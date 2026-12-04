@@ -10,11 +10,10 @@ use crate::fcsr::classify_f32;
 use crate::fcsr::round_f32;
 use crate::fcsr::RoundingMode;
 use crate::fcsr::FCSR;
-use crate::opcodes::*;
+use crate::isa;
 use crate::ram::MemoryRegion;
 use crate::ram::Ram;
 use crate::sign_extend;
-use crate::sign_extend12;
 use crate::syscalls::*;
 use std::fmt::Display;
 use std::ops::{Index, IndexMut};
@@ -384,596 +383,18 @@ impl RV64GC {
     }
 
     pub fn execute(&mut self) {
-        let current_ins = self.ram.read_word(self.registers[Pc]).unwrap();
-
+        let decoded = isa::fetch(&self.ram, self.registers[Pc]).unwrap();
         if let Ok(env) = std::env::var("DUMP_OPS") {
             if env == "1" {
-                trace!("opcode: {current_ins:08x}");
+                trace!("opcode: {:08x}", decoded.raw);
             }
         }
-
-        let ins = self.find_instruction(current_ins);
-        ins.execute_instruction(self);
-
-        if let RV64GCInstruction::IllegalInstruction(opcode) = ins {
-            panic!(
-                "instruction not implemented:\n\tpc: {:08x}\n\tinstruction: {opcode:08x}",
-                self.registers[Pc]
-            );
-        }
-
-        if current_ins & 3 == 3 {
-            self.registers[Pc] = self.registers[Pc].wrapping_add(4);
-        } else {
-            self.registers[Pc] = self.registers[Pc].wrapping_add(2);
-        }
+        decoded.instruction.execute_with_len(self, decoded.len);
     }
 
+    /// Compatibility entry point for callers that already have instruction bits.
     pub fn find_instruction(&self, current_ins: u32) -> RV64GCInstruction {
-        use RV64GCInstruction::*;
-
-        // Default values
-        let rd = current_ins.bit_range(7..12) as Reg;
-        let rs1 = current_ins.bit_range(15..20) as Reg;
-        let rs2 = current_ins.bit_range(20..25) as Reg;
-        let rs3 = current_ins.bit_range(27..32) as Reg;
-        let imm = current_ins.bit_range(20..32) as Imm;
-
-        let rm = current_ins.bit_range(12..15) as Reg;
-
-        if current_ins & 0b11 != 0b11 {
-            let c_ins = current_ins as u16;
-            let c_rs1 = c_ins.bit_range(7..12) as Reg;
-            let x_rs1 = c_ins.bit_range(7..10) as Reg;
-            let x2_rs1 = c_ins.bit_range(2..5) as Reg;
-            let c_rs2 = c_ins.bit_range(2..7) as Reg;
-
-            return match c_ins {
-                i if is_rv64c_nop_instruction(i) => Cnop,
-                i if is_rv64c_ebreak_instruction(i) => Cebreak,
-                i if is_rv64c_jalr_instruction(i) => Cjalr(c_rs1),
-                i if is_rv64c_add_instruction(i) => Cadd(c_rs1, c_rs2),
-
-                i if is_rv64c_jr_instruction(i) => Cjr(c_rs1),
-                i if is_rv64c_mv_instruction(i) => {
-                    trace!("c.mv opcode: {i:04x}");
-                    Cmv(c_rs1, c_rs2)
-                }
-
-                i if is_rv64c_addi_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 5 | (i.bit_range(2..7) as u32);
-                    let simm = sign_extend(imm.into(), 6);
-
-                    Caddi(c_rs1, simm)
-                }
-
-                i if is_rv64c_addiw_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 5 | (i.bit_range(2..7) as u32);
-                    let simm = sign_extend(imm.into(), 6);
-
-                    Caddiw(c_rs1, simm)
-                }
-
-                i if is_rv64c_addi16sp_instruction(i) => {
-                    let imm = (i.bit(12) as u16) << 9
-                        | i.bit_range(3..5) << 7
-                        | (i.bit(5) as u16) << 6
-                        | (i.bit(2) as u16) << 5
-                        | (i.bit(6) as u16) << 4;
-
-                    Caddi16sp(sign_extend(imm as u64, 10))
-                }
-
-                i if is_rv64c_lui_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 17 | u32::from(i.bit_range(2..7)) << 12;
-
-                    trace!("c.lui imm: {}", sign_extend(imm as u64, 18));
-
-                    Clui(c_rs1, imm)
-                }
-
-                i if is_rv64c_andi_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 5 | u32::from(i.bit_range(2..7));
-                    let simm = sign_extend(imm.into(), 6);
-                    Candi(x_rs1 + 8, simm)
-                }
-
-                i if is_rv64c_ldsp_instruction(i) => {
-                    let imm = (i.bit_range(2..5) as u32) << 6
-                        | (i.bit(12) as u32) << 5
-                        | (i.bit_range(5..7) as u32) << 3;
-
-                    trace!("c.ldsp opcode: {i:04x}");
-
-                    Cldsp(c_rs1, imm)
-                }
-
-                i if is_rv64c_lwsp_instruction(i) => {
-                    let imm = (i.bit_range(2..4) as u32) << 6
-                        | (i.bit(12) as u32) << 5
-                        | (i.bit_range(4..7) as u32) << 2;
-
-                    trace!("c.lwsp opcode: {i:04x}");
-
-                    Clwsp(c_rs1, imm)
-                }
-
-                i if is_rv64c_swsp_instruction(i) => {
-                    let imm = i.bit_range(7..9) << 6 | i.bit_range(9..13) << 2;
-
-                    Cswsp(c_rs2, imm.into())
-                }
-
-                i if is_rv64c_addi4spn_instruction(i) => {
-                    let imm = u32::from(i.bit_range(7..11)) << 6
-                        | u32::from(i.bit_range(11..13)) << 4
-                        | (i.bit(5) as u32) << 3
-                        | (i.bit(6) as u32) << 2;
-
-                    trace!("c.addi4spn opcode: {i:04x}");
-
-                    Caddi4spn(x2_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_li_instruction(i) => {
-                    trace!("c.li instruction: {:04x}", i);
-                    let imm = (i.bit(12) as u32) << 5 | u32::from(i.bit_range(2..7));
-                    Cli(c_rs1, imm)
-                }
-
-                i if is_rv64c_slli_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 5 | u32::from(i.bit_range(2..7));
-                    Cslli(c_rs1, imm)
-                }
-
-                i if is_rv64c_srli_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 5 | u32::from(i.bit_range(2..7));
-                    Csrli(x_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_srai_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 5 | u32::from(i.bit_range(2..7));
-                    Csrai(x_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_sdsp_instruction(i) => {
-                    let imm = (i.bit_range(7..10) as u32) << 6 | (i.bit_range(10..13) as u32) << 3;
-
-                    Csdsp(c_rs2, imm)
-                }
-
-                i if is_rv64c_ld_instruction(i) => {
-                    let imm = (i.bit_range(5..7) as u32) << 6 | (i.bit_range(10..13) as u32) << 3;
-
-                    Cld(x2_rs1 + 8, x_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_beqz_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 8
-                        | (i.bit_range(5..7) as u32) << 6
-                        | (i.bit(2) as u32) << 5
-                        | (i.bit_range(10..12) as u32) << 3
-                        | (i.bit_range(3..5) as u32) << 1;
-
-                    trace!("beqz imm: {imm}");
-
-                    Cbeqz(x_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_bnez_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 8
-                        | (i.bit_range(5..7) as u32) << 6
-                        | (i.bit(2) as u32) << 5
-                        | (i.bit_range(10..12) as u32) << 3
-                        | (i.bit_range(3..5) as u32) << 1;
-
-                    Cbnez(x_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_sd_instruction(i) => {
-                    let imm = (i.bit_range(5..7) as u32) << 6 | (i.bit_range(10..13) as u32) << 3;
-
-                    Csd(x_rs1 + 8, x2_rs1 + 8, imm)
-                }
-
-                // Wtf is this bit layout????
-                // [ 11 | 4 | 9 | 8 | 10 | 6 | 7 | 3 | 2 | 1 | 5 ]
-                //   12  11  10   9    8   7   6   5   4   3   2
-                i if is_rv64c_j_instruction(i) => {
-                    let imm = (i.bit(12) as u32) << 11
-                        | (i.bit(8) as u32) << 10
-                        | (i.bit_range(9..11) as u32) << 8
-                        | (i.bit(6) as u32) << 7
-                        | (i.bit(7) as u32) << 6
-                        | (i.bit(2) as u32) << 5
-                        | (i.bit(11) as u32) << 4
-                        | (i.bit_range(3..6) as u32) << 1;
-
-                    Cj(imm)
-                }
-
-                i if is_rv64c_sw_instruction(i) => {
-                    let imm = (i.bit(5) as u32) << 6
-                        | (i.bit_range(10..13) as u32) << 3
-                        | (i.bit(6) as u32) << 2;
-
-                    Csw(x_rs1 + 8, x2_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_lw_instruction(i) => {
-                    let imm = (i.bit(5) as u32) << 6
-                        | (i.bit_range(10..13) as u32) << 3
-                        | (i.bit(6) as u32) << 2;
-
-                    // NOTE: Rd is swapped for some reason
-                    Clw(x2_rs1 + 8, x_rs1 + 8, imm)
-                }
-
-                i if is_rv64c_or_instruction(i) => Cor(x_rs1 + 8, x2_rs1 + 8),
-
-                i if is_rv64c_and_instruction(i) => Cand(x_rs1 + 8, x2_rs1 + 8),
-
-                i if is_rv64c_xor_instruction(i) => Cxor(x_rs1 + 8, x2_rs1 + 8),
-
-                i if is_rv64c_sub_instruction(i) => Csub(x_rs1 + 8, x2_rs1 + 8),
-
-                i if is_rv64c_addw_instruction(i) => Caddw(x_rs1 + 8, x2_rs1 + 8),
-
-                i if is_rv64c_subw_instruction(i) => Csubw(x_rs1 + 8, x2_rs1 + 8),
-
-                i if is_rv64c_fsd_instruction(i) => {
-                    let imm = i.bit_range(5..7) << 6 | i.bit_range(10..13) << 3;
-                    Cfsd(x_rs1 + 8, x2_rs1 + 8, imm.into())
-                }
-
-                i if is_rv64c_fsdsp_instruction(i) => {
-                    let imm = i.bit_range(7..10) << 6 | i.bit_range(10..13) << 3;
-
-                    Cfsdsp(c_rs2, imm.into())
-                }
-
-                _ => IllegalInstruction(c_ins.into()),
-            };
-        }
-        match current_ins {
-            i if is_rv64i_add_instruction(i) => Add(rd, rs1, rs2),
-
-            i if is_rv64i_addi_instruction(i) => Addi(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_auipc_instruction(i) => {
-                let ov_imm = i.bit_range(12..32) << 12;
-                Auipc(rd, sign_extend(ov_imm.into(), 32))
-            }
-
-            i if is_rv64i_lui_instruction(i) => {
-                let ov_imm = i.bit_range(12..32) << 12;
-                Lui(rd, sign_extend(ov_imm.into(), 32))
-            }
-
-            i if is_rv64i_slti_instruction(i) => Slti(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_sltiu_instruction(i) => Sltiu(rd, rs1, imm),
-
-            i if is_rv64i_xori_instruction(i) => Xori(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_ori_instruction(i) => Ori(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_andi_instruction(i) => Andi(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_slli_instruction(i) => {
-                let shamt = i.bit_range(20..26);
-                Slli(rd, rs1, shamt)
-            }
-
-            i if is_rv64i_srli_instruction(i) => {
-                let shamt = i.bit_range(20..26);
-                Srli(rd, rs1, shamt)
-            }
-
-            i if is_rv64i_srai_instruction(i) => {
-                let shamt = i.bit_range(20..26);
-                Srai(rd, rs1, shamt)
-            }
-
-            i if is_rv64i_sll_instruction(i) => Sll(rd, rs1, rs2),
-
-            i if is_rv64i_srl_instruction(i) => Srl(rd, rs1, rs2),
-
-            i if is_rv64i_slt_instruction(i) => Slt(rd, rs1, rs2),
-
-            i if is_rv64i_sltu_instruction(i) => Sltu(rd, rs1, rs2),
-
-            i if is_rv64i_sub_instruction(i) => Sub(rd, rs1, rs2),
-
-            i if is_rv64i_xor_instruction(i) => Xor(rd, rs1, rs2),
-
-            i if is_rv64i_and_instruction(i) => And(rd, rs1, rs2),
-
-            i if is_rv64i_or_instruction(i) => Or(rd, rs1, rs2),
-
-            i if is_rv64i_ecall_instruction(i) => Ecall,
-
-            i if is_rv64i_fence_instruction(i) => {
-                Fence(i.bit_range(20..24) as u8, i.bit_range(24..28) as u8)
-            }
-
-            i if is_rv64i_lb_instruction(i) => Lb(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_lbu_instruction(i) => Lbu(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_lhu_instruction(i) => Lhu(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_sb_instruction(i) => {
-                let lo_offset = i.bit_range(7..12);
-                let hi_offset = i.bit_range(25..32);
-
-                let offset = (hi_offset << 5) | lo_offset;
-
-                Sb(rs1, rs2, sign_extend12(offset))
-            }
-
-            i if is_rv64i_sh_instruction(i) => {
-                let lo_offset = i.bit_range(7..12);
-                let hi_offset = i.bit_range(25..32);
-
-                let offset = (hi_offset << 5) | lo_offset;
-
-                Sh(rs1, rs2, sign_extend12(offset))
-            }
-
-            i if is_rv64i_lw_instruction(i) => Lw(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_sw_instruction(i) => {
-                let lo_offset = i.bit_range(7..12);
-                let hi_offset = i.bit_range(25..32);
-
-                let offset = (hi_offset << 5) | lo_offset;
-
-                Sw(rs1, rs2, sign_extend12(offset))
-            }
-
-            i if is_rv64i_ld_instruction(i) => Ld(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_sd_instruction(i) => {
-                let lo_offset = i.bit_range(7..12);
-                let hi_offset = i.bit_range(25..32);
-
-                let offset = (hi_offset << 5) | lo_offset;
-
-                Sd(rs1, rs2, sign_extend12(offset))
-            }
-
-            i if is_rv64i_jal_instruction(i) => {
-                let offset = (i.bit(31) as u32) << 20
-                    | i.bit_range(12..20) << 12
-                    | (i.bit(20) as u32) << 11
-                    | i.bit_range(21..31) << 1;
-
-                let s_offset = sign_extend(offset.into(), 21);
-
-                trace!("offset: {:#020b}", offset);
-                Jal(rd, s_offset)
-            }
-
-            i if is_rv64i_jalr_instruction(i) => Jalr(rd, rs1, sign_extend12(imm)),
-
-            i if is_rv64i_bge_instruction(i) => {
-                let offset = (i.bit(31) as u32) << 12
-                    | (i.bit(7) as u32) << 11
-                    | i.bit_range(25..31) << 5
-                    | i.bit_range(8..12) << 1;
-
-                Bge(rs1, rs2, offset)
-            }
-
-            i if is_rv64i_bgeu_instruction(i) => {
-                let offset = (i.bit(31) as u32) << 12
-                    | (i.bit(7) as u32) << 11
-                    | i.bit_range(25..31) << 5
-                    | i.bit_range(8..12) << 1;
-
-                Bgeu(rs1, rs2, offset)
-            }
-
-            i if is_rv64i_beq_instruction(i) => {
-                let offset = (i.bit(31) as u32) << 12
-                    | (i.bit(7) as u32) << 11
-                    | i.bit_range(25..31) << 5
-                    | i.bit_range(8..12) << 1;
-
-                Beq(rs1, rs2, offset)
-            }
-
-            i if is_rv64i_bne_instruction(i) => {
-                let offset = (i.bit(31) as u32) << 12
-                    | (i.bit(7) as u32) << 11
-                    | i.bit_range(25..31) << 5
-                    | i.bit_range(8..12) << 1;
-
-                Bne(rs1, rs2, offset)
-            }
-
-            i if is_rv64i_blt_instruction(i) => {
-                let offset = (i.bit(31) as u32) << 12
-                    | (i.bit(7) as u32) << 11
-                    | i.bit_range(25..31) << 5
-                    | i.bit_range(8..12) << 1;
-
-                Blt(rs1, rs2, offset)
-            }
-
-            i if is_rv64i_bltu_instruction(i) => {
-                let offset = (i.bit(31) as u32) << 12
-                    | (i.bit(7) as u32) << 11
-                    | i.bit_range(25..31) << 5
-                    | i.bit_range(8..12) << 1;
-
-                Bltu(rs1, rs2, offset)
-            }
-
-            i if is_rv64i_addiw_instruction(i) => Addiw(rd, rs1, imm),
-
-            i if is_rv64i_slliw_instruction(i) => {
-                let shamt = current_ins.bit_range(20..26);
-
-                Slliw(rd, rs1, shamt)
-            }
-
-            i if is_rv64i_srliw_instruction(i) => {
-                let shamt = current_ins.bit_range(20..26);
-
-                Srliw(rd, rs1, shamt)
-            }
-
-            i if is_rv64i_sraiw_instruction(i) => {
-                let shamt = i.bit_range(20..25);
-
-                Sraiw(rd, rs1, shamt)
-            }
-
-            i if is_rv64i_addw_instruction(i) => Addw(rd, rs1, rs2),
-
-            i if is_rv64i_subw_instruction(i) => Subw(rd, rs1, rs2),
-
-            i if is_rv64i_sllw_instruction(i) => Sllw(rd, rs1, rs2),
-
-            i if is_rv64i_srlw_instruction(i) => Srlw(rd, rs1, rs2),
-
-            i if is_rv64i_sraw_instruction(i) => Sraw(rd, rs1, rs2),
-
-            i if is_rv64i_lwu_instruction(i) => Lwu(rd, rs1, imm),
-
-            i if is_rv64m_mul_instruction(i) => Mul(rd, rs1, rs2),
-
-            i if is_rv64m_mulh_instruction(i) => Mulh(rd, rs1, rs2),
-
-            i if is_rv64m_mulhsu_instruction(i) => Mulhsu(rd, rs1, rs2),
-
-            i if is_rv64m_mulhu_instruction(i) => Mulhu(rd, rs1, rs2),
-
-            i if is_rv64m_div_instruction(i) => Div(rd, rs1, rs2),
-
-            i if is_rv64m_divu_instruction(i) => Divu(rd, rs1, rs2),
-
-            i if is_rv64m_rem_instruction(i) => Rem(rd, rs1, rs2),
-
-            i if is_rv64m_remu_instruction(i) => Remu(rd, rs1, rs2),
-
-            i if is_rv64m_mulw_instruction(i) => Mulw(rd, rs1, rs2),
-
-            i if is_rv64m_divw_instruction(i) => Divw(rd, rs1, rs2),
-
-            i if is_rv64m_divuw_instruction(i) => Divuw(rd, rs1, rs2),
-
-            i if is_rv64m_remw_instruction(i) => Remw(rd, rs1, rs2),
-
-            i if is_rv64m_remuw_instruction(i) => Remuw(rd, rs1, rs2),
-
-            i if is_rv64a_lrw_instruction(i) => Lrw(rd, rs1),
-
-            i if is_rv64a_lrd_instruction(i) => Lrd(rd, rs1),
-
-            i if is_rv64a_scw_instruction(i) => Scw(rd, rs1, rs2),
-
-            i if is_rv64a_scd_instruction(i) => Scd(rd, rs1, rs2),
-
-            i if is_rv64a_amoswapw_instruction(i) => Amoswapw(rd, rs1, rs2),
-
-            i if is_rv64a_amoaddw_instruction(i) => Amoaddw(rd, rs1, rs2),
-
-            i if is_rv64a_amoxorw_instruction(i) => Amoxorw(rd, rs1, rs2),
-
-            i if is_rv64a_amoandw_instruction(i) => Amoandw(rd, rs1, rs2),
-
-            i if is_rv64a_amoorw_instruction(i) => Amoorw(rd, rs1, rs2),
-
-            i if is_rv64a_amominw_instruction(i) => Amominw(rd, rs1, rs2),
-
-            i if is_rv64a_amomaxw_instruction(i) => Amomaxw(rd, rs1, rs2),
-
-            i if is_rv64a_amominuw_instruction(i) => Amominuw(rd, rs1, rs2),
-
-            i if is_rv64a_amomaxuw_instruction(i) => Amomaxuw(rd, rs1, rs2),
-
-            i if is_rv64a_amoswapd_instruction(i) => Amoswapd(rd, rs1, rs2),
-
-            i if is_rv64a_amoaddd_instruction(i) => Amoaddd(rd, rs1, rs2),
-
-            i if is_rv64a_amoxord_instruction(i) => Amoxord(rd, rs1, rs2),
-
-            i if is_rv64a_amoandd_instruction(i) => Amoandd(rd, rs1, rs2),
-
-            i if is_rv64a_amoord_instruction(i) => Amoord(rd, rs1, rs2),
-
-            i if is_rv64a_amomind_instruction(i) => Amomind(rd, rs1, rs2),
-
-            i if is_rv64a_amomaxd_instruction(i) => Amomaxd(rd, rs1, rs2),
-
-            i if is_rv64a_amominud_instruction(i) => Amominud(rd, rs1, rs2),
-
-            i if is_rv64a_amomaxud_instruction(i) => Amomaxud(rd, rs1, rs2),
-
-            // RV64F
-            i if is_rv64f_fmadds_instruction(i) => Fmadds(rd, rm, rs1, rs2, rs3),
-            i if is_rv64f_fmsubs_instruction(i) => Fmsubs(rd, rm, rs1, rs2, rs3),
-            i if is_rv64f_fnmadds_instruction(i) => Fnmadds(rd, rm, rs1, rs2, rs3),
-            i if is_rv64f_fnmsubs_instruction(i) => Fnmsubs(rd, rm, rs1, rs2, rs3),
-
-            i if is_rv64f_fadds_instruction(i) => Fadds(rd, rm, rs1, rs2),
-            i if is_rv64f_fsubs_instruction(i) => Fsubs(rd, rm, rs1, rs2),
-            i if is_rv64f_fmuls_instruction(i) => Fmuls(rd, rm, rs1, rs2),
-            i if is_rv64f_fdivs_instruction(i) => Fdivs(rd, rm, rs1, rs2),
-            i if is_rv64f_fsqrts_instruction(i) => Fsqrts(rd, rm, rs1),
-
-            i if is_rv64f_fsgnjs_instruction(i) => Fsgnjs(rd, rs1, rs2),
-            i if is_rv64f_fsgnjns_instruction(i) => Fsgnjs(rd, rs1, rs2),
-            i if is_rv64f_fsgnjxs_instruction(i) => Fsgnjs(rd, rs1, rs2),
-
-            i if is_rv64f_fmins_instruction(i) => Fmins(rd, rs1, rs2),
-            i if is_rv64f_fmaxs_instruction(i) => Fmaxs(rd, rs1, rs2),
-
-            i if is_rv64f_fcvtws_instruction(i) => Fcvtws(rd, rm, rs1),
-            i if is_rv64f_fcvtwus_instruction(i) => Fcvtws(rd, rm, rs1),
-            i if is_rv64f_fmvxw_instruction(i) => Fmvxw(rd, rs1),
-            i if is_rv64f_fmvwx_instruction(i) => Fmvwx(rd, rs1),
-
-            i if is_rv64f_feqs_instruction(i) => Feqs(rd, rs1, rs2),
-            i if is_rv64f_flts_instruction(i) => Flts(rd, rs1, rs2),
-            i if is_rv64f_fles_instruction(i) => Fles(rd, rs1, rs2),
-
-            i if is_rv64f_fclasss_instruction(i) => Fclasss(rd, rs1),
-
-            i if is_rv64f_fcvtsw_instruction(i) => Fcvtsw(rd, rm, rs1),
-            i if is_rv64f_fcvtswu_instruction(i) => Fcvtswu(rd, rm, rs1),
-
-            i if is_rv64f_flw_instruction(i) => {
-                trace!("flw: {i:08x}");
-                Flw(rd, rs1, imm)
-            }
-            i if is_rv64f_fsw_instruction(i) => {
-                let imm = i.bit_range(25..32) << 5 | i.bit_range(7..12);
-                trace!("fsw: {i:08x}");
-                trace!("imm: {}", sign_extend12(imm));
-
-                Fsw(rs1, rs2, imm)
-            }
-
-            // RV64D
-            i if is_rv64f_fsd_instruction(i) => {
-                let imm = i.bit_range(25..32) << 5 | i.bit_range(7..12);
-                let simm = sign_extend12(imm);
-
-                Fsd(rs1, rs2, simm)
-            }
-
-            i if is_rv64f_fsgnjd_instruction(i) => Fsgnjd(rd, rs1, rs2),
-
-            i if is_rv64f_fcvtds_instruction(i) => Fcvtds(rd, rm, rs1),
-
-            i if is_rv64f_fmvxd_instruction(i) => Fmvxd(rd, rs1),
-
-            _ => IllegalInstruction(current_ins),
-        }
+        isa::decode(current_ins).instruction
     }
 
     pub fn syscall_handler(&mut self) {
@@ -1084,14 +505,14 @@ impl RV64GC {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RV64GCInstruction {
     Add(Reg, Reg, Reg),
     Addi(Reg, Reg, Simm),
     Auipc(Reg, Simm),
     Lui(Reg, Simm),
     Slti(Reg, Reg, Simm),
-    Sltiu(Reg, Reg, Imm),
+    Sltiu(Reg, Reg, Simm),
     Xori(Reg, Reg, Simm),
     Ori(Reg, Reg, Simm),
     Andi(Reg, Reg, Simm),
@@ -1132,16 +553,16 @@ pub enum RV64GCInstruction {
     Sw(Reg, Reg, Simm),
     Jal(Reg, Simm),
     Jalr(Reg, Reg, Simm),
-    Beq(Reg, Reg, Imm),
-    Bne(Reg, Reg, Imm),
-    Blt(Reg, Reg, Imm),
-    Bge(Reg, Reg, Imm),
-    Bltu(Reg, Reg, Imm),
-    Bgeu(Reg, Reg, Imm),
+    Beq(Reg, Reg, Simm),
+    Bne(Reg, Reg, Simm),
+    Blt(Reg, Reg, Simm),
+    Bge(Reg, Reg, Simm),
+    Bltu(Reg, Reg, Simm),
+    Bgeu(Reg, Reg, Simm),
     IllegalInstruction(u32),
     Ld(Reg, Reg, Simm),
     Sd(Reg, Reg, Simm),
-    Addiw(Reg, Reg, Imm),
+    Addiw(Reg, Reg, Simm),
     Slliw(Reg, Reg, Imm),
     Srliw(Reg, Reg, Imm),
     Sraiw(Reg, Reg, Imm),
@@ -1150,7 +571,7 @@ pub enum RV64GCInstruction {
     Sllw(Reg, Reg, Reg),
     Srlw(Reg, Reg, Reg),
     Sraw(Reg, Reg, Reg),
-    Lwu(Reg, Reg, Imm),
+    Lwu(Reg, Reg, Simm),
     Mul(Reg, Reg, Reg),
     Mulh(Reg, Reg, Reg),
     Mulhsu(Reg, Reg, Reg),
@@ -1240,56 +661,28 @@ pub enum RV64GCInstruction {
     Fcvtwud(Reg, Reg),
     Fcvtdwu(Reg, Reg),
     Fcvtdw(Reg, Reg),
-    Flw(Reg, Reg, Imm),
-    Fsw(Reg, Reg, Imm),
-    Fld(Reg, Reg, Imm),
+    Flw(Reg, Reg, Simm),
+    Fsw(Reg, Reg, Simm),
+    Fld(Reg, Reg, Simm),
     Fsd(Reg, Reg, Simm),
     Fmvxd(Reg, Reg),
-
-    // NOTE: RV64C
-    Cebreak,
-    Cjalr(Reg),
-    Cadd(Reg, Reg),
-    Cjr(Reg),
-    Cmv(Reg, Reg),
-    Caddi16sp(Simm),
-    Clui(Reg, Imm),
-    Caddi4spn(Reg, Imm),
-    Cbeqz(Reg, Imm),
-    Cbnez(Reg, Imm),
-    Cli(Reg, Imm),
-    Csw(Reg, Reg, Imm),
-    Cfld(Reg, Reg, Imm),
-    Clw(Reg, Reg, Imm),
-    Cld(Reg, Reg, Imm),
-    Cfsd(Reg, Reg, Imm),
-    Cfsw(Reg, Reg, Imm),
-    Csd(Reg, Reg, Imm),
-    Cnop,
-    Caddi(Reg, Simm),
-    Caddiw(Reg, Simm),
-    Csrli(Reg, Imm),
-    Csrai(Reg, Imm),
-    Candi(Reg, Simm),
-    Csub(Reg, Reg),
-    Cxor(Reg, Reg),
-    Cor(Reg, Reg),
-    Cand(Reg, Reg),
-    Csubw(Reg, Reg),
-    Caddw(Reg, Reg),
-    Cj(Imm),
-    Cslli(Reg, Imm),
-    Cfldsp(Reg, Imm),
-    Clwsp(Reg, Imm),
-    Cflwsp(Reg, Imm),
-    Cldsp(Reg, Imm),
-    Cfsdsp(Reg, Imm),
-    Cswsp(Reg, Imm),
-    Csdsp(Reg, Imm),
 }
 
 impl RV64GCInstruction {
+    /// Execute a decoded 32-bit instruction and advance the PC.
+    /// For a compressed instruction use the length returned by the decoder.
     pub fn execute_instruction(&self, cpu: &mut RV64GC) {
+        self.execute_with_len(cpu, 4);
+    }
+
+    pub fn execute_with_len(&self, cpu: &mut RV64GC, len: u8) {
+        assert!(len == 2 || len == 4);
+        let mut next_pc = cpu.registers[Pc].wrapping_add(u64::from(len));
+        self.execute_inner(cpu, &mut next_pc);
+        cpu.registers[Pc] = next_pc;
+    }
+
+    fn execute_inner(&self, cpu: &mut RV64GC, next_pc: &mut u64) {
         use RV64GCInstruction::*;
 
         let span = span!(Level::TRACE, "execute_instruction");
@@ -1410,7 +803,7 @@ impl RV64GCInstruction {
 
             Fence(_, _) => {}
 
-            FenceI => todo!(),
+            FenceI => {} // No decoded-instruction cache in this interpreter.
 
             Uret => todo!(),
 
@@ -1524,7 +917,7 @@ impl RV64GCInstruction {
             }
 
             Sw(rs1, rs2, simm) => {
-                let addr = cpu.registers[rs1] as i64 + simm;
+                let addr = cpu.registers[rs1].wrapping_add_signed(*simm);
 
                 cpu.ram
                     .write_word(addr as u64, cpu.registers[rs2] as u32)
@@ -1556,106 +949,52 @@ impl RV64GCInstruction {
             }
 
             Jal(rd, simm) => {
-                let span = span!(Level::TRACE, "jal");
-                let _guard = span.enter();
-
-                if *rd > 0 {
-                    cpu.registers[rd] = cpu.registers[Pc] + 4;
-                }
-                cpu.registers[Pc] = (cpu.registers[Pc] as i64 + simm) as u64;
-
-                // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                // behaviour
-                cpu.registers[Pc] -= 4;
+                let target = cpu.registers[Pc].wrapping_add_signed(*simm);
+                cpu.registers[rd] = *next_pc;
+                *next_pc = target;
             }
 
             Jalr(rd, rs1, simm) => {
-                let jump_addr = (cpu.registers[rs1] as i64).wrapping_add(*simm);
-
-                if *rd > 0 {
-                    cpu.registers[rd] = cpu.registers[Pc] + 4;
-                }
-                cpu.registers[Pc] = (jump_addr as u64) & !1;
-
-                // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                // behaviour
-                cpu.registers[Pc] -= 4;
+                // Read the target before writing rd: rd and rs1 may alias.
+                let target = cpu.registers[rs1].wrapping_add_signed(*simm) & !1;
+                cpu.registers[rd] = *next_pc;
+                *next_pc = target;
             }
 
-            Beq(rs1, rs2, imm) => {
+            Beq(rs1, rs2, offset) => {
                 if cpu.registers[rs1] == cpu.registers[rs2] {
-                    let simm = sign_extend12(*imm);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-
-                    // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                    // behaviour
-                    cpu.registers[Pc] -= 4;
+                    *next_pc = cpu.registers[Pc].wrapping_add_signed(*offset);
                 }
             }
-
-            Bne(rs1, rs2, imm) => {
+            Bne(rs1, rs2, offset) => {
                 if cpu.registers[rs1] != cpu.registers[rs2] {
-                    let simm = sign_extend12(*imm);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-
-                    // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                    // behaviour
-                    cpu.registers[Pc] -= 4;
+                    *next_pc = cpu.registers[Pc].wrapping_add_signed(*offset);
                 }
             }
-
-            Blt(rs1, rs2, imm) => {
-                let rs1 = cpu.registers[rs1] as i64;
-                let rs2 = cpu.registers[rs2] as i64;
-                if rs1 < rs2 {
-                    trace!("blt: {rs1} < {rs2}");
-                    let simm = sign_extend12(*imm);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-
-                    // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                    // behaviour
-                    cpu.registers[Pc] -= 4;
+            Blt(rs1, rs2, offset) => {
+                if (cpu.registers[rs1] as i64) < (cpu.registers[rs2] as i64) {
+                    *next_pc = cpu.registers[Pc].wrapping_add_signed(*offset);
                 }
             }
-
-            Bge(rs1, rs2, imm) => {
+            Bge(rs1, rs2, offset) => {
                 if (cpu.registers[rs1] as i64) >= (cpu.registers[rs2] as i64) {
-                    let simm = sign_extend12(*imm);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-
-                    // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                    // behaviour
-                    cpu.registers[Pc] -= 4;
+                    *next_pc = cpu.registers[Pc].wrapping_add_signed(*offset);
                 }
             }
-
-            Bltu(rs1, rs2, imm) => {
+            Bltu(rs1, rs2, offset) => {
                 if cpu.registers[rs1] < cpu.registers[rs2] {
-                    let simm = sign_extend12(*imm);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-
-                    // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                    // behaviour
-                    cpu.registers[Pc] -= 4;
+                    *next_pc = cpu.registers[Pc].wrapping_add_signed(*offset);
                 }
             }
-
-            Bgeu(rs1, rs2, imm) => {
+            Bgeu(rs1, rs2, offset) => {
                 if cpu.registers[rs1] >= cpu.registers[rs2] {
-                    let simm = sign_extend12(*imm);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-
-                    // Due to adding 4 to the PC every step, we must decrement by 4 to revert this
-                    // behaviour
-                    cpu.registers[Pc] -= 4;
+                    *next_pc = cpu.registers[Pc].wrapping_add_signed(*offset);
                 }
             }
 
-            Addiw(rd, rs1, imm) => {
-                let simm = sign_extend12(*imm);
-                let value = (cpu.registers[rs1] as i32).wrapping_add(simm as i32);
-
-                cpu.registers[rd] = sign_extend(value as u64, 32) as u64;
+            Addiw(rd, rs1, simm) => {
+                let value = (cpu.registers[rs1] as i32).wrapping_add(*simm as i32);
+                cpu.registers[rd] = value as i64 as u64;
             }
 
             Slliw(rd, rs1, shamt) => {
@@ -1710,10 +1049,8 @@ impl RV64GCInstruction {
             }
 
             Lwu(rd, rs1, offset) => {
-                let addr = (cpu.registers[rs1] as i64).wrapping_add(sign_extend12(*offset));
-                let mem = cpu.ram.read_word(addr as u64).unwrap();
-
-                cpu.registers[rd] = sign_extend(u64::from(mem), 32) as u64;
+                let addr = cpu.registers[rs1].wrapping_add_signed(*offset);
+                cpu.registers[rd] = u64::from(cpu.ram.read_word(addr).unwrap());
             }
 
             Mul(rd, rs1, rs2) => {
@@ -2094,7 +1431,7 @@ impl RV64GCInstruction {
                 let rs2 = f32::from_bits(cpu.float_registers[rs2] as u32);
                 let rs3 = f32::from_bits(cpu.float_registers[rs3] as u32);
 
-                cpu.float_registers[rd] = u64::from(round_f32((rs1 * rs2) + rs3, rm).to_bits());
+                cpu.float_registers[rd] = u64::from(round_f32(rs1.mul_add(rs2, rs3), rm).to_bits());
             }
 
             Fmsubs(rd, rm, rs1, rs2, rs3) => {
@@ -2108,7 +1445,8 @@ impl RV64GCInstruction {
                 let rs2 = f32::from_bits(cpu.float_registers[rs2] as u32);
                 let rs3 = f32::from_bits(cpu.float_registers[rs3] as u32);
 
-                cpu.float_registers[rd] = u64::from(round_f32((rs1 * rs2) - rs3, rm).to_bits());
+                cpu.float_registers[rd] =
+                    u64::from(round_f32(rs1.mul_add(rs2, -rs3), rm).to_bits());
             }
 
             Fnmadds(rd, rm, rs1, rs2, rs3) => {
@@ -2122,7 +1460,8 @@ impl RV64GCInstruction {
                 let rs2 = f32::from_bits(cpu.float_registers[rs2] as u32);
                 let rs3 = f32::from_bits(cpu.float_registers[rs3] as u32);
 
-                cpu.float_registers[rd] = u64::from(round_f32(-(rs1 * rs2) + rs3, rm).to_bits());
+                cpu.float_registers[rd] =
+                    u64::from(round_f32(-rs1.mul_add(rs2, rs3), rm).to_bits());
             }
 
             Fnmsubs(rd, rm, rs1, rs2, rs3) => {
@@ -2136,7 +1475,8 @@ impl RV64GCInstruction {
                 let rs2 = f32::from_bits(cpu.float_registers[rs2] as u32);
                 let rs3 = f32::from_bits(cpu.float_registers[rs3] as u32);
 
-                cpu.float_registers[rd] = u64::from(round_f32(-(rs1 * rs2) - rs3, rm).to_bits());
+                cpu.float_registers[rd] =
+                    u64::from(round_f32((-rs1).mul_add(rs2, rs3), rm).to_bits());
             }
 
             Fadds(rd, rm, rs1, rs2) => {
@@ -2211,36 +1551,21 @@ impl RV64GCInstruction {
             }
 
             Fsgnjs(rd, rs1, rs2) => {
-                let rs1 = cpu.float_registers[rs1] as u32;
-                let rs2 = cpu.float_registers[rs2] as u32;
-
-                let sign_bit = rs1.bit(31);
-                let res = *rs2.bit_range(0..31).set_bit(31, sign_bit);
-
-                cpu.float_registers[rd] = u64::from(res);
+                let a = cpu.float_registers[rs1] as u32;
+                let b = cpu.float_registers[rs2] as u32;
+                cpu.float_registers[rd] = u64::from((a & 0x7fff_ffff) | (b & 0x8000_0000));
             }
 
             Fsgnjns(rd, rs1, rs2) => {
-                let rs1 = cpu.float_registers[rs1] as u32;
-                let rs2 = cpu.float_registers[rs2] as u32;
-
-                let sign_bit = rs1.bit(31);
-                let res = *rs2.bit_range(0..31).set_bit(31, !sign_bit);
-
-                cpu.float_registers[rd] = u64::from(res);
+                let a = cpu.float_registers[rs1] as u32;
+                let b = cpu.float_registers[rs2] as u32;
+                cpu.float_registers[rd] = u64::from((a & 0x7fff_ffff) | (!b & 0x8000_0000));
             }
 
             Fsgnjxs(rd, rs1, rs2) => {
-                let rs1 = cpu.float_registers[rs1] as u32;
-                let rs2 = cpu.float_registers[rs2] as u32;
-
-                let rs1_sign_bit = rs1.bit(31);
-                let rs2_sign_bit = rs2.bit(31);
-                let res = *rs2
-                    .bit_range(0..31)
-                    .set_bit(31, rs1_sign_bit ^ rs2_sign_bit);
-
-                cpu.float_registers[rd] = u64::from(res);
+                let a = cpu.float_registers[rs1] as u32;
+                let b = cpu.float_registers[rs2] as u32;
+                cpu.float_registers[rd] = u64::from(a ^ (b & 0x8000_0000));
             }
 
             Fmins(rd, rs1, rs2) => {
@@ -2356,9 +1681,7 @@ impl RV64GCInstruction {
             Fmvwx(rd, rs1) => cpu.float_registers[rd] = cpu.registers[rs1] & u32::MAX as u64,
 
             Flw(rd, rs1, imm) => {
-                let simm = sign_extend12(*imm);
-                let addr = (cpu.registers[rs1] as i64).wrapping_add(simm) as u64;
-                trace!("simm: {simm}");
+                let addr = cpu.registers[rs1].wrapping_add_signed(*imm);
                 let value = f32::from_bits(cpu.ram.read_word(addr).unwrap());
 
                 trace!("flw addr: {addr:08x}");
@@ -2370,11 +1693,13 @@ impl RV64GCInstruction {
                 let value = cpu.float_registers[rs2] as u32;
                 trace!("fsw: {value}");
                 cpu.ram
-                    .write_word(
-                        (cpu.registers[rs1] as i64).wrapping_add(sign_extend12(*imm)) as u64,
-                        value,
-                    )
+                    .write_word(cpu.registers[rs1].wrapping_add_signed(*imm), value)
                     .unwrap();
+            }
+
+            Fld(rd, rs1, simm) => {
+                let addr = cpu.registers[rs1].wrapping_add_signed(*simm);
+                cpu.float_registers[rd] = cpu.ram.read_doubleword(addr).unwrap();
             }
 
             Fsd(rs1, rs2, simm) => {
@@ -2385,245 +1710,18 @@ impl RV64GCInstruction {
                     .unwrap();
             }
 
-            Fcvtds(rd, rm, rs1) => {
-                let rm = if *rm == 0b111 {
-                    cpu.fcsr.frm
-                } else {
-                    RoundingMode::from(rm)
-                };
-
-                let dbl_precision = f64::from_bits(cpu.float_registers[rs1]);
-                cpu.float_registers[rd] = (round_f32(dbl_precision as f32, rm)).to_bits() as u64;
+            Fcvtds(rd, _rm, rs1) => {
+                let single = f32::from_bits(cpu.float_registers[rs1] as u32);
+                cpu.float_registers[rd] = f64::from(single).to_bits();
             }
 
             Fmvxd(rd, rs1) => cpu.registers[rd] = cpu.float_registers[rs1],
 
             Fsgnjd(rd, rs1, rs2) => {
-                let sign_bit_rem = cpu.float_registers[rs1] & 0x8000000000000000;
-                cpu.float_registers[rd] = sign_bit_rem & cpu.float_registers[rs2];
+                let a = cpu.float_registers[rs1];
+                let b = cpu.float_registers[rs2];
+                cpu.float_registers[rd] = (a & 0x7fff_ffff_ffff_ffff) | (b & 0x8000_0000_0000_0000);
             }
-
-            // NOTE: RV64C
-            Cebreak => panic!("c.ebreak not implemented!"),
-
-            Cjalr(rs1) => {
-                cpu.registers[Ra] = cpu.registers[Pc] + 2;
-                // Subtract 2, since we add 2 after this instruction
-                cpu.registers[Pc] = cpu.registers[rs1].wrapping_sub(2);
-            }
-
-            Cadd(rd, rs1) => cpu.registers[rd] = cpu.registers[rd].wrapping_add(cpu.registers[rs1]),
-
-            Cor(rd, rs1) => cpu.registers[rd] |= cpu.registers[rs1],
-
-            Cand(rd, rs1) => cpu.registers[rd] &= cpu.registers[rs1],
-
-            Cxor(rd, rs1) => cpu.registers[rd] ^= cpu.registers[rs1],
-
-            Cjr(rs1) => {
-                // Subtract 2, since we add 2 after this instruction
-                cpu.registers[Pc] = cpu.registers[rs1].wrapping_sub(2);
-            }
-
-            Cmv(rd, rs1) => cpu.registers[rd] = cpu.registers[rs1],
-
-            Cldsp(rd, imm) => {
-                let addr = cpu.registers[Sp] + *imm as u64;
-                let res = cpu.ram.read_doubleword(addr);
-
-                if let Err(res) = res {
-                    panic!("{}", res);
-                }
-
-                let res = res.unwrap();
-
-                cpu.registers[rd] = res;
-            }
-
-            Caddi4spn(rd, imm) => cpu.registers[rd] = cpu.registers[Sp] + u64::from(*imm),
-
-            Caddi16sp(simm) => {
-                cpu.registers[Sp] = cpu.registers[Sp].wrapping_add_signed(*simm);
-            }
-
-            Cli(rd, imm) => {
-                let simm = sign_extend(u64::from(*imm), 6);
-                trace!("c.li x{rd}, {simm}");
-                cpu.registers[rd] = simm as u64;
-            }
-
-            Cslli(rd, imm) => cpu.registers[rd] = cpu.registers[rd].wrapping_shl(*imm),
-
-            Csdsp(rs1, imm) => {
-                let offset = cpu.registers[Sp].wrapping_add(*imm as u64);
-                let res = cpu.ram.write_doubleword(offset, cpu.registers[rs1]);
-
-                if let Err(res) = res {
-                    panic!("{}", res);
-                }
-            }
-
-            Cld(rd, rs1, imm) => {
-                let res = cpu
-                    .ram
-                    .read_doubleword(cpu.registers[rs1].wrapping_add(*imm as u64));
-
-                if let Err(res) = res {
-                    panic!("{}", res);
-                }
-
-                let res = res.unwrap();
-
-                cpu.registers[rd] = res;
-            }
-
-            Caddi(rd, simm) => {
-                cpu.registers[rd] = (cpu.registers[rd] as i64).wrapping_add(*simm) as u64;
-            }
-
-            Cbeqz(rs1, imm) => {
-                if cpu.registers[rs1] == 0 {
-                    let simm = sign_extend(*imm as u64, 9);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-                    trace!("c.beqz addr: {:08x}", cpu.registers[Pc]);
-                    trace!("c.beqz simm: {simm}");
-
-                    // Subtract 2, since we add 2 after this instruction
-                    cpu.registers[Pc] = cpu.registers[Pc].wrapping_sub(2);
-                }
-            }
-
-            Cbnez(rs1, imm) => {
-                if cpu.registers[rs1] != 0 {
-                    let simm = sign_extend(*imm as u64, 9);
-                    cpu.registers[Pc] = (cpu.registers[Pc] as i64).wrapping_add(simm) as u64;
-
-                    // Subtract 2, since we add 2 after this instruction
-                    cpu.registers[Pc] = cpu.registers[Pc].wrapping_sub(2);
-                }
-            }
-
-            Csd(rs1, rs2, imm) => {
-                let offset = cpu.registers[rs1].wrapping_add(*imm as u64);
-                let res = cpu.ram.write_doubleword(offset, cpu.registers[rs2]);
-
-                if let Err(res) = res {
-                    panic!("{}", res);
-                }
-            }
-
-            Clui(rd, imm) => {
-                let simm = sign_extend(*imm as u64, 18);
-                cpu.registers[rd] = simm as u64;
-            }
-
-            Candi(rd, simm) => {
-                cpu.registers[rd] = ((cpu.registers[rd] as i64) & simm) as u64;
-            }
-
-            Cj(imm) => {
-                let simm = sign_extend12(*imm);
-                cpu.registers[Pc] = (cpu.registers[Pc] as i64)
-                    .wrapping_add(simm)
-                    .wrapping_sub(2) as u64;
-            }
-
-            Csw(rs1, rs2, imm) => {
-                let offset = cpu.registers[rs1].wrapping_add(*imm as u64);
-                let res = cpu.ram.write_word(offset, cpu.registers[rs2] as u32);
-
-                if let Err(res) = res {
-                    panic!("{}", res);
-                }
-            }
-
-            Csrli(rd, imm) => {
-                cpu.registers[rd] = cpu.registers[rd].wrapping_shr(*imm);
-            }
-
-            Csrai(rd, imm) => {
-                cpu.registers[rd] = (cpu.registers[rd] as i64).wrapping_shr(*imm) as u64;
-            }
-
-            Caddiw(rd, simm) => {
-                let rd_val = cpu.registers[rd] as i64 as i32;
-
-                cpu.registers[rd] =
-                    sign_extend(rd_val.wrapping_add(*simm as i32) as u64, 32) as u64;
-            }
-
-            Clwsp(rd, imm) => {
-                let res = cpu
-                    .ram
-                    .read_word(cpu.registers[Sp].wrapping_add(*imm as u64));
-
-                if let Err(res) = res {
-                    panic!("{}", res);
-                }
-
-                let res = res.unwrap();
-
-                let val = sign_extend(res.into(), 32);
-                cpu.registers[rd] = val as u64;
-            }
-
-            Cnop => {}
-
-            Csub(rd, rs1) => {
-                cpu.registers[rd] = cpu.registers[rd].wrapping_sub(cpu.registers[rs1]);
-            }
-
-            Clw(rd, rs1, imm) => {
-                let offset = cpu.registers[rs1].wrapping_add(*imm as u64);
-                let res = cpu.ram.read_word(offset);
-
-                if let Err(res) = res {
-                    panic!("{}", res);
-                }
-
-                let res = res.unwrap();
-
-                cpu.registers[rd] = sign_extend(res.into(), 32) as u64;
-            }
-
-            Caddw(rd, rs1) => {
-                let rd_val = cpu.registers[rd] as i32;
-                let rs1_val = cpu.registers[rs1] as i32;
-
-                cpu.registers[rd] = rd_val.wrapping_add(rs1_val) as i64 as u64;
-            }
-
-            Csubw(rd, rs1) => {
-                let rd_val = cpu.registers[rd] as i32;
-                let rs1_val = cpu.registers[rs1] as i32;
-
-                cpu.registers[rd] = rd_val.wrapping_sub(rs1_val) as i64 as u64;
-            }
-
-            Cfsd(rs1, rs2, imm) => cpu
-                .ram
-                .write_doubleword(
-                    cpu.registers[rs1] + u64::from(*imm),
-                    cpu.float_registers[rs2],
-                )
-                .unwrap(),
-
-            Cfsdsp(rs1, imm) => {
-                cpu.ram
-                    .write_doubleword(
-                        cpu.registers[Sp] + u64::from(*imm),
-                        cpu.float_registers[rs1],
-                    )
-                    .unwrap();
-            }
-
-            Cswsp(rs1, offset) => cpu
-                .ram
-                .write_word(
-                    cpu.registers[Sp] + *offset as u64,
-                    cpu.registers[rs1] as u32,
-                )
-                .unwrap(),
 
             _ => todo!(),
         }
@@ -2680,18 +1778,15 @@ impl Display for RV64GCInstruction {
             }
 
             Jal(rd, imm) => {
-                let simm = crate::sign_extend(*imm as u64, 20);
-                write!(f, "jal x{rd}, {simm}")
+                write!(f, "jal x{rd}, {imm}")
             }
 
             Bne(rs1, rs2, imm) => {
-                let simm = crate::sign_extend(*imm as u64, 13);
-                write!(f, "bne x{rs1}, x{rs2}, {simm}")
+                write!(f, "bne x{rs1}, x{rs2}, {imm}")
             }
 
             Bge(rs1, rs2, imm) => {
-                let simm = crate::sign_extend(*imm as u64, 13);
-                write!(f, "bge x{rs1}, x{rs2}, {simm}")
+                write!(f, "bge x{rs1}, x{rs2}, {imm}")
             }
 
             Lw(rd, rs1, simm) => {
@@ -2706,6 +1801,7 @@ impl Display for RV64GCInstruction {
 #[derive(Debug)]
 pub struct RV64GCRegisters {
     registers: [u64; 33],
+    discarded: u64,
 }
 
 impl Display for RV64GCRegisters {
@@ -2729,7 +1825,7 @@ impl Index<&u8> for RV64GCRegisters {
 
 impl IndexMut<&u8> for RV64GCRegisters {
     fn index_mut(&mut self, index: &u8) -> &mut Self::Output {
-        self.registers.get_mut(*index as usize).unwrap()
+        self.writable(*index as usize)
     }
 }
 
@@ -2743,7 +1839,7 @@ impl Index<usize> for RV64GCRegisters {
 
 impl IndexMut<usize> for RV64GCRegisters {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        self.registers.get_mut(index).unwrap()
+        self.writable(index)
     }
 }
 
@@ -2757,7 +1853,7 @@ impl Index<RV64GCRegAbiName> for RV64GCRegisters {
 
 impl IndexMut<RV64GCRegAbiName> for RV64GCRegisters {
     fn index_mut(&mut self, index: RV64GCRegAbiName) -> &mut Self::Output {
-        self.registers.get_mut(index as usize).unwrap()
+        self.writable(index as usize)
     }
 }
 
@@ -2771,6 +1867,16 @@ impl RV64GCRegisters {
     pub fn new() -> RV64GCRegisters {
         RV64GCRegisters {
             registers: [0u64; 33],
+            discarded: 0,
+        }
+    }
+
+    fn writable(&mut self, index: usize) -> &mut u64 {
+        if index == 0 {
+            self.discarded = 0;
+            &mut self.discarded
+        } else {
+            &mut self.registers[index]
         }
     }
 

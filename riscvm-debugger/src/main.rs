@@ -77,15 +77,11 @@ fn update_ins_table(cpu: &RV64GC, ins_count: usize) -> Vec<(u64, RV64GCInstructi
 
     let mut pc = cpu.registers[32];
     for _ in 0..ins_count {
-        let ins = cpu.ram.read_word(pc).unwrap_or(0x00000013);
-        let dec = cpu.find_instruction(ins);
-        ins_vec.push((pc, dec));
-
-        if ins & 3 != 3 {
-            pc += 2;
-        } else {
-            pc += 4;
-        }
+        let Ok(decoded) = riscvm_core::isa::fetch(&cpu.ram, pc) else {
+            break;
+        };
+        ins_vec.push((pc, decoded.instruction));
+        pc = pc.wrapping_add(u64::from(decoded.len));
     }
 
     ins_vec
