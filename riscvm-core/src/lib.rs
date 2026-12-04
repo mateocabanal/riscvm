@@ -3,6 +3,7 @@ pub mod csr;
 pub mod exception;
 pub mod fcsr;
 pub mod mmu;
+pub mod isa;
 pub mod opcodes;
 pub mod ram;
 pub mod syscalls;

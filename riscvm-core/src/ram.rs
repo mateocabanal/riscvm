@@ -194,7 +194,13 @@ impl Ram {
     }
 
     pub fn read_halfword(&self, address: u64) -> Result<u64, MemoryError> {
-        self.read_nbytes(address, 2)
+        let next = address
+            .checked_add(1)
+            .ok_or(MemoryError::InvalidAddress(address))?;
+        Ok(u64::from(u16::from_le_bytes([
+            self.read_byte(address)?,
+            self.read_byte(next)?,
+        ])))
     }
 
     pub fn write_halfword(&mut self, address: u64, value: u64) -> Result<(), MemoryError> {

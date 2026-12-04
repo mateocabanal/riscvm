@@ -1,3 +1,7 @@
+//! Legacy individual opcode predicates retained for compatibility.
+//! The interpreter and debugger use the hierarchical decoder in [crate::isa].
+//! These predicates are not the authoritative instruction decoder.
+
 // RV64I Base Integer Instructions
 
 use bit::BitIndex;
